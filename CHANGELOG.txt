@@ -1,0 +1,3 @@
+better late than never to edit/make a changelog.
+
+V2.11 fixes icons not showing up in the windows executable by making all the icons unicode characters instead of crappy hand drawn icons.

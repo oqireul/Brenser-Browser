@@ -1,0 +1,890 @@
+import sys
+import os
+import re
+import shutil
+import subprocess
+import threading
+import tarfile
+import hashlib
+import platform
+ 
+SOFTWARE_RENDERING = True
+ROUNDED_CONTENT = True
+ 
+if SOFTWARE_RENDERING:
+    _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (_flags + " --disable-gpu --disable-gpu-compositing").strip()
+import requests
+from PyQt6.QtCore import (
+    Qt, QUrl, QTimer, QStringListModel, QFileInfo, QObject, QThread, pyqtSignal, QRectF,
+)
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLineEdit,
+    QCompleter, QTabWidget, QToolButton, QPushButton, QStackedWidget,
+    QToolBar, QFileDialog, QLabel, QMessageBox,
+)
+from PyQt6.QtGui import QPainterPath, QRegion
+from PyQt6.QtNetwork import QNetworkProxy
+from PyQt6.QtWebEngineWidgets import QWebEngineView
+from PyQt6.QtWebEngineCore import (
+    QWebEngineProfile, QWebEnginePage, QWebEngineSettings,
+    QWebEngineUrlRequestInterceptor,
+)
+ 
+HOME_URL = "https://www.google.com"
+TOR_DOWNLOAD_URL = "https://www.torproject.org/download/"
+ 
+ICONS = {
+    "back": "\u2190",
+    "close": "\u2716",
+    "forward": "\u2192",
+    "reload": "\u27F2",
+    "home": "\u2302",
+    "minimize": "\u2013",
+    "maximize": "\u25A1",
+    "restore": "\u2750",
+    "private": "\u2B1A",
+    "private_lock": "\U0001F512\uFE0E",
+    "history": "\u25A4",
+    "newtab": "+",
+    "vpn": "\u26E8",
+}
+ 
+LABELS = {
+    "back": "Back",
+    "close": "Close",
+    "forward": "Forward",
+    "reload": "Reload",
+    "home": "Home",
+    "minimize": "Minimize",
+    "maximize": "Maximize",
+    "restore": "Restore",
+    "private": "Private",
+    "private_lock": "Private",
+    "history": "History",
+    "newtab": "New Tab",
+    "vpn": "Brenser VPN",
+}
+ 
+TOOLTIPS = {
+    "back": "Go back one page",
+    "forward": "Go forward one page",
+    "reload": "Reload this page",
+    "home": "Go to the home page",
+    "history": "Open your browsing history",
+    "private": "Open a new private window",
+    "minimize": "Minimize the window",
+    "maximize": "Maximize the window",
+    "restore": "Restore the window size",
+    "close": "Close the window",
+    "newtab": "Open a new tab",
+}
+ 
+def icon_text(key, label=None):
+    return f"{ICONS[key]}  {label or LABELS[key]}"
+ 
+def onion_verdict(url):
+    host = url.host().lower().rstrip(".")
+    if not host.endswith(".onion"):
+        return None
+    label = host[: -len(".onion")].split(".")[-1]
+    if re.fullmatch(r"[a-z2-7]{56}", label) or re.fullmatch(r"[a-z2-7]{16}", label):
+        return "valid"
+    return "invalid"
+ 
+class OnionBlocker(QWebEngineUrlRequestInterceptor):
+ 
+    def interceptRequest(self, info):
+        host = info.requestUrl().host().lower().rstrip(".")
+        if host.endswith(".onion"):
+            info.block(True)
+ 
+ARCHIVE_URL = "https://archive.torproject.org/tor-package-archive/torbrowser/"
+VPN_SOCKS_PORT = 9250
+APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Brenser")
+ 
+class EngineInstaller(QThread):
+    progress = pyqtSignal(str)
+    failed = pyqtSignal(str)
+    done = pyqtSignal()
+ 
+    def __init__(self, dest_dir, parent=None):
+        super().__init__(parent)
+        self.dest_dir = dest_dir
+ 
+    def run(self):
+        try:
+            self._install()
+        except Exception as e:
+            self.failed.emit(f"Couldn't download the VPN engine: {e}")
+        else:
+            self.done.emit()
+ 
+    def _find_bundle(self):
+        listing = requests.get(ARCHIVE_URL, timeout=30).text
+        versions = re.findall(r'href="(\d+\.\d+(?:\.\d+)?)/"', listing)
+        versions.sort(key=lambda v: [int(x) for x in v.split(".")], reverse=True)
+        for ver in versions[:8]:
+            base = f"{ARCHIVE_URL}{ver}/"
+            page = requests.get(base, timeout=30).text
+            m = re.search(r'href="(tor-expert-bundle[^"]*windows-x86_64[^"]*\.tar\.gz)"', page)
+            if m:
+                sums = re.search(r'href="(sha256sums-signed-build\.txt)"', page)
+                return base + m.group(1), m.group(1), (base + sums.group(1)) if sums else None
+        raise RuntimeError("no Windows engine build found")
+ 
+    def _install(self):
+        self.progress.emit("Setting up VPN...")
+        url, fname, sums_url = self._find_bundle()
+ 
+        expected = None
+        if sums_url:
+            for line in requests.get(sums_url, timeout=30).text.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[1].lstrip("*") == fname:
+                    expected = parts[0].lower()
+ 
+        os.makedirs(self.dest_dir, exist_ok=True)
+        tmp = os.path.join(self.dest_dir, "engine.tar.gz.part")
+        sha = hashlib.sha256()
+        last_pct = -1
+        with requests.get(url, stream=True, timeout=30) as r:
+            r.raise_for_status()
+            total = int(r.headers.get("content-length", 0))
+            got = 0
+            with open(tmp, "wb") as f:
+                for chunk in r.iter_content(65536):
+                    f.write(chunk)
+                    sha.update(chunk)
+                    got += len(chunk)
+                    if total:
+                        pct = got * 100 // total
+                        if pct != last_pct:
+                            last_pct = pct
+                            self.progress.emit(f"Setting up VPN {pct}%")
+ 
+        if expected and sha.hexdigest() != expected:
+            os.remove(tmp)
+            raise RuntimeError("the download failed its integrity check")
+ 
+        self.progress.emit("Setting up VPN...")
+        with tarfile.open(tmp) as tar:
+            try:
+                tar.extractall(self.dest_dir, filter="data")
+            except TypeError:
+                tar.extractall(self.dest_dir)
+        os.remove(tmp)
+ 
+class VPNManager(QObject):
+    state_changed = pyqtSignal(str)
+    detail = pyqtSignal(str)
+    notice = pyqtSignal(str)
+    error = pyqtSignal(str)
+    _engine_line = pyqtSignal(str)
+ 
+    def __init__(self):
+        super().__init__()
+        self.state = "off"
+        self.port = VPN_SOCKS_PORT
+        self._tor_proc = None
+        self._installer = None
+        self._engine_dir = os.path.join(APP_DIR, "vpn-engine")
+        self._data_dir = os.path.join(APP_DIR, "vpn-data")
+        self._default_proxy = QNetworkProxy.applicationProxy()
+        self._watchdog = QTimer(self)
+        self._watchdog.setInterval(500)
+        self._watchdog.timeout.connect(self._check_engine)
+        self._watchdog_left = 0
+        self._engine_line.connect(self._on_engine_line)
+ 
+    def _set_state(self, state):
+        self.state = state
+        self.state_changed.emit(state)
+ 
+    def _engine_path(self):
+        installed = os.path.join(self._engine_dir, "tor", "tor.exe")
+        if os.path.isfile(installed):
+            return installed
+        return shutil.which("tor")
+ 
+    def toggle(self):
+        if self.state != "off":
+            self.disable()
+            return None
+ 
+        exe = self._engine_path()
+        if exe:
+            return self._start_engine(exe)
+ 
+        if platform.system() != "Windows" or platform.machine().lower() not in ("amd64", "x86_64"):
+            return "Brenser VPN's automatic setup currently supports 64-bit Windows only."
+ 
+        self._set_state("starting")
+        self.detail.emit("Setting up VPN...")
+        self._installer = EngineInstaller(self._engine_dir, self)
+        self._installer.progress.connect(self.detail.emit)
+        self._installer.failed.connect(self._install_failed)
+        self._installer.done.connect(self._install_done)
+        self._installer.start()
+        return None
+ 
+    def _install_failed(self, msg):
+        if self.state == "starting":
+            self._set_state("off")
+            self.error.emit(msg + "\n\nCheck your internet connection and try again.")
+ 
+    def _install_done(self):
+        if self.state != "starting":
+            return
+        exe = self._engine_path()
+        err = self._start_engine(exe) if exe else "The VPN engine files are missing after setup."
+        if err:
+            self._set_state("off")
+            self.error.emit(err)
+ 
+    def _start_engine(self, exe):
+        try:
+            os.makedirs(self._data_dir, exist_ok=True)
+            cmd = [exe, "--SocksPort", f"127.0.0.1:{self.port}",
+                   "--DataDirectory", self._data_dir, "--Log", "notice stdout"]
+            for flag, name in (("--GeoIPFile", "geoip"), ("--GeoIPv6File", "geoip6")):
+                path = os.path.join(self._engine_dir, "data", name)
+                if os.path.isfile(path):
+                    cmd += [flag, path]
+            self._tor_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as e:
+            return f"Brenser VPN couldn't start:\n{e}"
+ 
+        threading.Thread(target=self._read_engine, args=(self._tor_proc,), daemon=True).start()
+        self._set_state("starting")
+        self.detail.emit("VPN Connecting 0%")
+        self._watchdog_left = 240
+        self._watchdog.start()
+        return None
+ 
+    def _read_engine(self, proc):
+        try:
+            for line in proc.stdout:
+                self._engine_line.emit(line.strip())
+        except (OSError, ValueError):
+            pass
+ 
+    def _on_engine_line(self, line):
+        if self.state != "starting":
+            return
+        m = re.search(r"Bootstrapped (\d+)%", line)
+        if not m:
+            return
+        pct = int(m.group(1))
+        self.detail.emit(f"VPN Connecting {pct}%")
+        if pct >= 100:
+            self._watchdog.stop()
+            self._set_state("armed")
+ 
+    def _check_engine(self):
+        if self._tor_proc is not None and self._tor_proc.poll() is not None:
+            self._watchdog.stop()
+            self._tor_proc = None
+            self._set_state("off")
+            self.error.emit("The VPN stopped unexpectedly. Try turning it on again.")
+            return
+        self._watchdog_left -= 1
+        if self._watchdog_left <= 0 and self.state == "starting":
+            self._watchdog.stop()
+            self._kill_engine()
+            self._set_state("off")
+            self.error.emit("Brenser VPN took too long to connect. Try again in a moment.")
+ 
+    def consume_arm(self):
+        if self.state != "armed":
+            return False
+        proxy = QNetworkProxy(QNetworkProxy.ProxyType.Socks5Proxy, "127.0.0.1", self.port)
+        QNetworkProxy.setApplicationProxy(proxy)
+        self._set_state("active")
+        return True
+ 
+    def disable(self):
+        self._watchdog.stop()
+        QNetworkProxy.setApplicationProxy(self._default_proxy)
+        self._kill_engine()
+        self._set_state("off")
+ 
+    def _kill_engine(self):
+        if self._tor_proc is not None:
+            try:
+                self._tor_proc.terminate()
+            except OSError:
+                pass
+            self._tor_proc = None
+ 
+    def shutdown(self):
+        QNetworkProxy.setApplicationProxy(self._default_proxy)
+        self._kill_engine()
+ 
+VPN = None
+ 
+class BrenserPage(QWebEnginePage):
+    def __init__(self, profile, window, parent=None):
+        super().__init__(profile, parent)
+        self._window = window
+ 
+    def acceptNavigationRequest(self, url, nav_type, is_main_frame):
+        if is_main_frame and self._window.guard_navigation(self, url):
+            return False
+        return super().acceptNavigationRequest(url, nav_type, is_main_frame)
+ 
+    def createWindow(self, window_type):
+        return self._window.add_new_tab(blank=True).page()
+ 
+class AddressBar(QLineEdit):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+ 
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        if event.reason() in (
+            Qt.FocusReason.MouseFocusReason,
+            Qt.FocusReason.TabFocusReason,
+            Qt.FocusReason.BacktabFocusReason,
+            Qt.FocusReason.ShortcutFocusReason,
+        ):
+            QTimer.singleShot(0, self.selectAll)
+ 
+    def mousePressEvent(self, event):
+        if self.hasFocus():
+            super().mousePressEvent(event)
+        else:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+ 
+class SearchCompleter(QCompleter):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.model = QStringListModel()
+        self.setModel(self.model)
+        self.setCompletionMode(QCompleter.CompletionMode.UnfilteredPopupCompletion)
+ 
+    def update_suggestions(self, text):
+ 
+        if VPN is not None and VPN.state != "off":
+            self.model.setStringList([])
+            return
+        if not text or len(text) < 2 or "." in text or text.startswith("http"):
+            self.model.setStringList([])
+            return
+        try:
+            url = f"https://suggestqueries.google.com/complete/search?client=firefox&q={text}"
+            response = requests.get(url, timeout=0.5)
+            if response.status_code == 200:
+                suggestions = response.json()[1]
+                self.model.setStringList(suggestions[:8])
+                self.complete()
+        except Exception:
+            pass
+ 
+class RoundedStack(QStackedWidget):
+    RADIUS = 12
+ 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not ROUNDED_CONTENT:
+            return
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(self.rect()), self.RADIUS, self.RADIUS)
+        self.setMask(QRegion(path.toFillPolygon().toPolygon()))
+ 
+class BrenserTabs(QTabWidget):
+    def __init__(self):
+        super().__init__()
+        self.bar = self.tabBar()
+ 
+def build_theme(private):
+    if private:
+        return dict(
+            chrome="#150826", bar="#1d0b36", tab_sel="#3a1a70", tab_hover="#2a1250",
+            field="#1e0a35", field_border="#5a0080", text="#ddd", subtext="#b9a6d6",
+            hover="#2e1558", accent="#c18bff",
+        )
+    return dict(
+        chrome="#1c1c21", bar="#26272e", tab_sel="#33343d", tab_hover="#2a2b33",
+        field="#2d2e37", field_border="#3d3e4a", text="#e8e8ee", subtext="#a9aab6",
+        hover="#363742", accent="#7aa7ff",
+    )
+ 
+class Brenser(QMainWindow):
+    def __init__(self, private=False):
+        super().__init__()
+ 
+        self.private = private
+        self._fullscreen_browser = None
+        self.theme = build_theme(private)
+ 
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
+ 
+        self.storage_path = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Brenser")
+        if not self.private and not os.path.exists(self.storage_path):
+            os.makedirs(self.storage_path)
+ 
+        if self.private:
+            self.profile = QWebEngineProfile(self)
+        else:
+            self.profile = QWebEngineProfile("BrenserMain", self)
+            self.profile.setPersistentStoragePath(self.storage_path)
+            self.profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.AllowPersistentCookies)
+ 
+        self.profile.setHttpUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 OPR/106.0.0.0")
+        self.profile.downloadRequested.connect(self.handle_download)
+ 
+        self._onion_blocker = OnionBlocker(self)
+        self.profile.setUrlRequestInterceptor(self._onion_blocker)
+ 
+        settings = self.profile.settings()
+        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalStorageEnabled, True)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True)
+ 
+        self.central_widget = QWidget()
+        self.central_widget.setObjectName("root")
+        self.setCentralWidget(self.central_widget)
+        self.main_layout = QVBoxLayout(self.central_widget)
+        self.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.main_layout.setSpacing(0)
+ 
+        self.apply_theme()
+ 
+        self.title_bar = QWidget()
+        self.title_bar.setObjectName("titleBar")
+        self.title_bar.setFixedHeight(48)
+        title_bar_layout = QHBoxLayout(self.title_bar)
+        title_bar_layout.setContentsMargins(10, 0, 8, 0)
+        title_bar_layout.setSpacing(4)
+ 
+        self.tabs = BrenserTabs()
+        self.tabs.setDocumentMode(True)
+        self.tabs.setTabsClosable(True)
+        self.tabs.setMovable(True)
+        self.tabs.bar.setDrawBase(False)
+        self.tabs.bar.setExpanding(False)
+        self.tabs.tabCloseRequested.connect(self.close_tab)
+        self.tabs.bar.tabMoved.connect(self.sync_tab_moved)
+ 
+        self.add_tab_button = QToolButton()
+        self.add_tab_button.setObjectName("newTabBtn")
+        self.add_tab_button.setText(icon_text("newtab"))
+        self.add_tab_button.setToolTip(TOOLTIPS["newtab"])
+        self.add_tab_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_tab_button.clicked.connect(lambda: self.add_new_tab())
+        self.add_tab_button.setFixedHeight(32)
+ 
+        title_bar_layout.addWidget(self.add_tab_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_bar_layout.addWidget(self.tabs)
+ 
+        self.win_buttons = {}
+        for ico, action in [("minimize", self.showMinimized), ("maximize", self.toggle_maximize), ("close", self.close)]:
+            btn = QPushButton(icon_text(ico))
+            btn.setObjectName("closeBtn" if ico == "close" else "winBtn")
+            btn.setFixedHeight(30)
+            btn.setToolTip(TOOLTIPS[ico])
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(action)
+            self.win_buttons[ico] = btn
+            title_bar_layout.addWidget(btn)
+ 
+        self.main_layout.addWidget(self.title_bar)
+ 
+        self.create_navbar()
+ 
+        self.tab_content = RoundedStack()
+        self.content_frame = QWidget()
+        self.content_frame.setObjectName("contentFrame")
+        content_layout = QVBoxLayout(self.content_frame)
+        content_layout.setContentsMargins(10, 0, 10, 10)
+        content_layout.addWidget(self.tab_content)
+        self.main_layout.addWidget(self.content_frame, 1)
+        self.tabs.currentChanged.connect(self.tab_content.setCurrentIndex)
+ 
+        self.add_new_tab(QUrl(HOME_URL), "Google")
+        self.showMaximized()
+        self.refresh_max_button()
+ 
+        self._drag_pos = None
+        self.title_bar.mousePressEvent = self.title_bar_mouse_press
+        self.title_bar.mouseMoveEvent = self.title_bar_mouse_move
+ 
+        VPN.state_changed.connect(self.on_vpn_state)
+        VPN.detail.connect(self.on_vpn_detail)
+        VPN.notice.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
+        VPN.error.connect(self.on_vpn_error)
+        self.on_vpn_state(VPN.state)
+ 
+    def apply_theme(self):
+        t = self.theme
+        self.central_widget.setStyleSheet(f"""
+            * {{ font-family: 'Segoe UI', 'Segoe UI Symbol', 'Segoe UI Emoji'; }}
+            QWidget#root, QWidget#titleBar, QWidget#contentFrame {{ background: {t['chrome']}; }}
+ 
+            QTabWidget::pane {{ border: none; }}
+            QTabBar {{ background: transparent; }}
+            QTabBar::tab {{
+                background: transparent;
+                color: {t['subtext']};
+                padding: 7px 14px;
+                margin: 7px 2px;
+                border: none;
+                border-radius: 10px;
+                min-width: 90px;
+                max-width: 190px;
+            }}
+            QTabBar::tab:selected {{ background: {t['tab_sel']}; color: white; }}
+            QTabBar::tab:hover:!selected {{ background: {t['tab_hover']}; color: white; }}
+            QTabBar::close-button {{ subcontrol-position: right; border-radius: 8px; }}
+            QTabBar::close-button:hover {{ background: rgba(255, 255, 255, 40); }}
+ 
+            QToolButton#newTabBtn {{
+                color: {t['text']}; background: transparent; border: none;
+                border-radius: 10px; padding: 6px 10px; margin-right: 4px; font-size: 12px;
+            }}
+            QToolButton#newTabBtn:hover {{ background: {t['hover']}; }}
+ 
+            QPushButton#winBtn, QPushButton#closeBtn {{
+                background: transparent; border: none; color: {t['text']};
+                border-radius: 10px; padding: 0 12px; font-size: 12px;
+            }}
+            QPushButton#winBtn:hover {{ background: {t['hover']}; }}
+            QPushButton#closeBtn:hover {{ background: #c42b1c; color: white; }}
+ 
+            QToolBar {{ background: {t['bar']}; border: none; padding: 8px 12px; spacing: 6px; }}
+            QToolButton#navBtn {{
+                color: {t['text']}; background: transparent; border: none;
+                border-radius: 12px; padding: 6px 12px; font-size: 13px;
+            }}
+            QToolButton#navBtn:hover {{ background: {t['hover']}; }}
+            QToolButton#navBtn:pressed {{ background: {t['field_border']}; }}
+ 
+            QToolButton#vpnBtn {{
+                color: {t['text']}; background: {t['field']};
+                border: 1px solid {t['field_border']};
+                border-radius: 14px; padding: 6px 14px; font-size: 13px; font-weight: 600;
+            }}
+            QToolButton#vpnBtn:hover {{ background: {t['hover']}; }}
+            QToolButton#vpnBtn[vpn="starting"] {{ background: #b7791f; border-color: #b7791f; color: white; }}
+            QToolButton#vpnBtn[vpn="armed"]    {{ background: #2b5fd9; border-color: #2b5fd9; color: white; }}
+            QToolButton#vpnBtn[vpn="active"]   {{ background: #1f9d55; border-color: #1f9d55; color: white; }}
+ 
+            QLineEdit#urlBar {{
+                background: {t['field']}; color: {t['text']};
+                border: 1px solid {t['field_border']}; border-radius: 18px;
+                padding: 7px 16px; font-size: 13px;
+                selection-background-color: {t['accent']}; selection-color: #101018;
+            }}
+            QLineEdit#urlBar:focus {{ border: 2px solid {t['accent']}; padding: 6px 15px; }}
+ 
+            QLabel#privateBadge {{
+                background: transparent; color: {t['subtext']}; font-size: 12px;
+            }}
+ 
+            QStatusBar {{ background: {t['chrome']}; color: {t['subtext']}; }}
+        """)
+ 
+    def title_bar_mouse_press(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+ 
+    def title_bar_mouse_move(self, event):
+        if self._drag_pos and event.buttons() == Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+ 
+    def toggle_maximize(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+        self.refresh_max_button()
+ 
+    def refresh_max_button(self):
+        key = "restore" if self.isMaximized() else "maximize"
+        self.win_buttons["maximize"].setText(icon_text(key))
+        self.win_buttons["maximize"].setToolTip(TOOLTIPS[key])
+ 
+    def handle_fullscreen(self, request, browser):
+        request.accept()
+        if request.toggleOn():
+            browser.setParent(None)
+            browser.showFullScreen()
+            self._fullscreen_browser = browser
+        else:
+            browser.showNormal()
+            self.tab_content.insertWidget(self.tabs.currentIndex(), browser)
+            self.tab_content.setCurrentIndex(self.tabs.currentIndex())
+            self._fullscreen_browser = None
+ 
+    def handle_download(self, download):
+        old_path = download.suggestedFileName()
+        suffix = QFileInfo(old_path).suffix()
+ 
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save File", old_path, f"Files (*.{suffix});;All Files (*)"
+        )
+ 
+        if path:
+            download.setDownloadDirectory(os.path.dirname(path))
+            download.setDownloadFileName(os.path.basename(path))
+            download.accept()
+            download.receivedBytesChanged.connect(lambda: self.statusBar().showMessage(
+                f"Downloading {os.path.basename(path)}: {download.receivedBytes() // 1024} KB received"
+            ))
+            download.isFinishedChanged.connect(
+                lambda: self.statusBar().showMessage("Download Complete", 5000) if download.isFinished() else None
+            )
+        else:
+            download.cancel()
+ 
+    def make_nav_button(self, key, slot):
+        btn = QToolButton()
+        btn.setObjectName("navBtn")
+        btn.setText(icon_text(key))
+        btn.setToolTip(TOOLTIPS[key])
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.clicked.connect(slot)
+        return btn
+ 
+    def create_navbar(self):
+        self.nav_container = QToolBar()
+        self.nav_container.setMovable(False)
+        self.main_layout.addWidget(self.nav_container)
+ 
+        self.nav_container.addWidget(self.make_nav_button(
+            "home", lambda: self.tab_content.currentWidget().setUrl(QUrl(HOME_URL))))
+        self.nav_container.addWidget(self.make_nav_button(
+            "back", lambda: self.tab_content.currentWidget().back()))
+        self.nav_container.addWidget(self.make_nav_button(
+            "forward", lambda: self.tab_content.currentWidget().forward()))
+        self.nav_container.addWidget(self.make_nav_button(
+            "reload", lambda: self.tab_content.currentWidget().reload()))
+ 
+        self.url_bar = AddressBar()
+        self.url_bar.setObjectName("urlBar")
+        self.url_bar.setPlaceholderText("Search Google or type a URL")
+        if self.private:
+            self.lock_label = QLabel(icon_text("private_lock"), self.url_bar)
+            self.lock_label.setObjectName("privateBadge")
+            self.lock_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            lock_layout = QHBoxLayout(self.url_bar)
+            lock_layout.setContentsMargins(14, 0, 0, 0)
+            lock_layout.addWidget(self.lock_label, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self.url_bar.setTextMargins(78, 0, 0, 0)
+        self.url_bar.returnPressed.connect(self.navigate_to_url)
+        self.completer = SearchCompleter(self.url_bar)
+        self.url_bar.setCompleter(self.completer)
+        self.url_bar.textChanged.connect(self.completer.update_suggestions)
+        self.nav_container.addWidget(self.url_bar)
+ 
+        if not self.private:
+            self.nav_container.addWidget(self.make_nav_button(
+                "history", lambda: self.open_history_page(new_tab=True)))
+ 
+        self.nav_container.addWidget(self.make_nav_button("private", self.open_private_window))
+ 
+        self.vpn_btn = QToolButton()
+        self.vpn_btn.setObjectName("vpnBtn")
+        self.vpn_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.vpn_btn.clicked.connect(self.on_vpn_clicked)
+        self.nav_container.addWidget(self.vpn_btn)
+ 
+    def on_vpn_clicked(self):
+        error = VPN.toggle()
+        if error:
+            QMessageBox.information(self, "Brenser VPN", error)
+ 
+    def on_vpn_detail(self, text):
+        if VPN.state == "starting":
+            self.vpn_btn.setText(icon_text("vpn", text))
+ 
+    def on_vpn_error(self, msg):
+        self.statusBar().showMessage(msg.splitlines()[0], 8000)
+        if QApplication.activeWindow() is self:
+            QMessageBox.information(self, "Brenser VPN", msg)
+ 
+    def on_vpn_state(self, state):
+        texts = {
+            "off":      (icon_text("vpn"), "Turn on Brenser VPN. It starts protecting your traffic on your next page load or reload."),
+            "starting": (icon_text("vpn", "VPN Starting..."), "Brenser VPN is getting ready. Click to cancel."),
+            "armed":    (icon_text("vpn", "VPN Armed - reload"), "Brenser VPN is armed. Reload this page or open a new one to start. Click to turn off."),
+            "active":   (icon_text("vpn", "VPN On"), "Brenser VPN is on for every tab. Click to turn off."),
+        }
+        text, tip = texts[state]
+        self.vpn_btn.setText(text)
+        self.vpn_btn.setToolTip(tip)
+        self.vpn_btn.setProperty("vpn", state)
+        self.vpn_btn.style().unpolish(self.vpn_btn)
+        self.vpn_btn.style().polish(self.vpn_btn)
+ 
+        status = {
+            "off": "Brenser VPN is off. New pages load normally.",
+            "starting": "Brenser VPN is getting ready...",
+            "armed": "Brenser VPN armed. Reload or open a page to start routing.",
+            "active": "Brenser VPN is on. New pages in all tabs are routed through it.",
+        }
+        self.statusBar().showMessage(status[state], 6000)
+ 
+    def _safe_load(self, page, url):
+        try:
+            page.setUrl(url)
+        except RuntimeError:
+            pass
+ 
+    def guard_navigation(self, page, url):
+        verdict = onion_verdict(url)
+        if verdict == "valid":
+            QTimer.singleShot(0, lambda: self._safe_load(page, QUrl(TOR_DOWNLOAD_URL)))
+            return True
+        if verdict == "invalid":
+            self.statusBar().showMessage("That isn't a valid web address.", 5000)
+            return True
+ 
+        if url.scheme() in ("http", "https") and VPN.consume_arm():
+ 
+            QTimer.singleShot(300, lambda: self._safe_load(page, url))
+            return True
+        return False
+ 
+    def open_private_window(self):
+        self.private_window = Brenser(private=True)
+        self.private_window.show()
+ 
+    def open_history_page(self, new_tab=True):
+        history_file = os.path.join(self.storage_path, "history.txt")
+        links_html = ""
+        if os.path.exists(history_file):
+            with open(history_file, "r") as f:
+                lines = f.readlines()
+            unique_links = list(dict.fromkeys(lines[::-1]))
+            for link in unique_links:
+                link = link.strip()
+                if link: links_html += f"<li><a href='{link}'>{link}</a></li>"
+        else:
+            links_html = "<li>Your history is empty.</li>"
+ 
+        html = f"""
+        <html><head><style>
+            body {{ font-family: 'Segoe UI', sans-serif; padding: 40px; background: #f4f4f7; }}
+            .container {{ background: white; padding: 25px; border-radius: 16px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); max-width: 800px; margin: auto; }}
+            h1 {{ border-bottom: 2px solid #f0f0f0; padding-bottom: 10px; }}
+            ul {{ list-style: none; padding: 0; }}
+            li {{ padding: 10px 0; border-bottom: 1px solid #f9f9f9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+            a {{ color: #0078d4; text-decoration: none; }}
+        </style></head>
+        <body><div class='container'><h1>Brenser History</h1><ul>{links_html}</ul></div></body></html>
+        """
+ 
+        if new_tab:
+            self.add_new_tab_with_html(html, "History")
+        else:
+            self.tab_content.currentWidget().setHtml(html)
+ 
+    def inject_dark_mode(self, browser):
+        js = """
+        (function() {
+            var style = document.createElement('style');
+            style.innerHTML = `
+                html { filter: invert(1) hue-rotate(180deg) !important; }
+                img, video, canvas, iframe { filter: invert(1) hue-rotate(180deg) !important; }
+            `;
+            document.head.appendChild(style);
+        })();
+        """
+        browser.page().runJavaScript(js)
+ 
+    def add_new_tab(self, qurl=None, label="New Tab", blank=False):
+        if qurl is None: qurl = QUrl(HOME_URL)
+        browser = QWebEngineView()
+        browser.setPage(BrenserPage(self.profile, self, browser))
+        if not blank:
+            browser.setUrl(qurl)
+ 
+        browser.page().fullScreenRequested.connect(lambda request, b=browser: self.handle_fullscreen(request, b))
+ 
+        if self.private:
+            browser.loadFinished.connect(lambda _, b=browser: self.inject_dark_mode(b))
+ 
+        idx = self.tabs.addTab(QWidget(), label)
+        self.tab_content.insertWidget(idx, browser)
+        self.tabs.setCurrentIndex(idx)
+        self.tab_content.setCurrentIndex(idx)
+ 
+        browser.urlChanged.connect(lambda qurl, b=browser: self.update_urlbar(qurl, b))
+        if not self.private:
+            browser.urlChanged.connect(self.save_to_history)
+        browser.loadFinished.connect(lambda _, b=browser: self.update_tab_title(b))
+        return browser
+ 
+    def add_new_tab_with_html(self, html, label="New Tab"):
+        browser = QWebEngineView()
+        browser.setPage(BrenserPage(self.profile, self, browser))
+        browser.setHtml(html)
+ 
+        idx = self.tabs.addTab(QWidget(), label)
+        self.tab_content.insertWidget(idx, browser)
+        self.tabs.setCurrentIndex(idx)
+        self.tab_content.setCurrentIndex(idx)
+ 
+    def sync_tab_moved(self, from_idx, to_idx):
+        w = self.tab_content.widget(from_idx)
+        self.tab_content.removeWidget(w)
+        self.tab_content.insertWidget(to_idx, w)
+        self.tab_content.setCurrentIndex(self.tabs.currentIndex())
+ 
+    def save_to_history(self, qurl):
+        url_s = qurl.toString()
+        if url_s and not url_s.startswith("data:text/html") and "google.com/search" not in url_s:
+            with open(os.path.join(self.storage_path, "history.txt"), "a") as f:
+                f.write(url_s + "\n")
+ 
+    def update_tab_title(self, browser):
+        idx = self.tab_content.indexOf(browser)
+        if idx != -1:
+            title = browser.page().title()
+            self.tabs.setTabText(idx, (title[:12] + '..') if len(title) > 12 else (title if title else "New Tab"))
+ 
+    def close_tab(self, i):
+        if self.tabs.count() > 1:
+            self.tabs.removeTab(i)
+            w = self.tab_content.widget(i)
+            self.tab_content.removeWidget(w)
+            w.deleteLater()
+ 
+    def navigate_to_url(self):
+        text = self.url_bar.text().strip()
+        if not text:
+            return
+        if not self.private and text.lower() == "brenser://history":
+            self.open_history_page(new_tab=False)
+            return
+        if "." not in text or " " in text:
+            q = QUrl(f"https://www.google.com/search?q={QUrl.toPercentEncoding(text).data().decode()}")
+        else:
+            q = QUrl.fromUserInput(text)
+ 
+        self.tab_content.currentWidget().setUrl(q)
+ 
+    def update_urlbar(self, q, browser):
+        if browser == self.tab_content.currentWidget():
+            if q.toString().startswith("data:text/html"):
+                self.url_bar.setText("brenser://history")
+            else:
+                self.url_bar.setText(q.toString())
+ 
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    VPN = VPNManager()
+    app.aboutToQuit.connect(VPN.shutdown)
+    window = Brenser()
+    window.show()
+    sys.exit(app.exec())
